@@ -4,6 +4,9 @@ A small PowerShell script for Windows that looks inside the Claude apps on your 
 
 In December 2026 people found out that the Claude desktop app had carried a hidden, encrypted device scanner called **Umber Finch**. Anthropic says it was a fraud prevention test that ran from December 15 to 27, and has [removed it](https://support.claude.com/en/articles/19289096-removing-a-fraud-prevention-test-from-claude). A script from the fraud detection company **Sift**, which builds a fingerprint of your device, is [still in there](https://enjoy.dev/blog/claude-desktop-umber-finch/).
 
+> [!WARNING]
+> Don't use `-Install` yet. The daily check trusts files and settings that a normal program can change, which could hand that program admin rights. A fix is on the way. Just looking is fine.
+
 ## What it does
 
 - **Looks** through the Claude desktop app and Claude Code for Umber Finch, Glistening Summit, Sift and Anthropic's `device_check_token`.
