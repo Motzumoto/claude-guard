@@ -46,6 +46,14 @@ function Read-App([string]$Path, $Has, $Names) {
     } finally { $fs.Dispose() }
 }
 
+# Links are left out: one planted in somebody's profile could point this run, which is SYSTEM, at another program.
+function Get-Files([string]$Path, [bool]$Top = $true) {
+    $i = Get-Item -LiteralPath $Path -Force
+    if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { if ($Top) { throw 'it is a link' }; return }
+    if (-not $i.PSIsContainer) { return $i }
+    foreach ($c in @(Get-ChildItem -LiteralPath $Path -Force)) { Get-Files $c.FullName $false }
+}
+
 function Get-Apps {
     if ($TestApp) { return [pscustomobject]@{ App = 'Claude desktop'; Version = 'test'; Path = $TestApp } }
     $who = @{}; if ($admin) { $who.AllUsers = $true }
@@ -107,20 +115,22 @@ if ($Install) {
 }
 
 $state = "$Data\last-look.json"; $before = @{}
-if (Test-Path $state) { foreach ($r in (Get-Content $state -Raw | ConvertFrom-Json)) { $before["$($r.App)|$($r.Version)"] = $r } }
+# A saved result that can't be read only means that everything is looked at again.
+try { foreach ($r in (Get-Content $state -Raw | ConvertFrom-Json)) { $before["$($r.App)|$($r.Version)|$($r.Path)"] = $r } } catch { }
 $report = @(); $news = @(); $sites = [Collections.Generic.HashSet[string]]::new([string[]]$always)
 foreach ($app in @(Get-Apps)) {
-    $was = $before["$($app.App)|$($app.Version)"]
+    $was = $before["$($app.App)|$($app.Version)|$($app.Path)"]; $read = $true
     $has = [Collections.Generic.HashSet[string]]::new(); $names = [Collections.Generic.HashSet[string]]::new()
     if ($was) { foreach ($h in $was.Has) { [void]$has.Add($h) }; foreach ($h in $was.Names) { [void]$names.Add($h) } }   # same version: no need to read it again
     else {
-        $files = if (Test-Path $app.Path -PathType Leaf) { Get-Item $app.Path } else { Get-ChildItem $app.Path -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.asar', '.js', '.node', '.bin', '.wasm', '.exe' } }
-        foreach ($f in $files) { Read-App $f.FullName $has $names }
+        # One app that can't be read must not stop the look at the others.
+        try { foreach ($f in @(Get-Files $app.Path | Where-Object { $_.Extension -in '.asar', '.js', '.node', '.bin', '.wasm', '.exe' })) { Read-App $f.FullName $has $names } }
+        catch { $read = $false; $news += "$($app.App) $($app.Version) could not be checked: $($_.Exception.Message)" }
         if ($has.Count) { $news += "$($app.App) contains: $(@($has) -join ', ')" }
     }
     # Looked up every time: an address can be pointed somewhere else without a new version.
     foreach ($n in $names) { if ($n -match $vendors -or @(Get-Behind $n | Where-Object { $_ -match $vendors }).Count) { [void]$sites.Add($n) } }
-    $report += [pscustomobject]@{ App = $app.App; Version = $app.Version; Path = $app.Path; Has = @($has); Names = @($names) }
+    $report += [pscustomobject]@{ App = $app.App; Version = $app.Version; Path = $app.Path; Has = @($has); Names = @($names); Read = $read }
 }
 
 if ($Install -or $Auto) {
@@ -128,12 +138,12 @@ if ($Install -or $Auto) {
     $add = @($want | Where-Object { $_ -notin $now })
     if ($add.Count) { Set-Blocked $want; $news += "Blocked: $($add -join ', ')" }
     foreach ($r in @($report | Where-Object { $_.App -eq 'Claude desktop' -and @($_.Has | Where-Object { $_ -in $cutOff }).Count })) {
-        foreach ($exe in @(Get-ChildItem $r.Path -Recurse -File -Filter *.exe -ErrorAction SilentlyContinue)) {
+        foreach ($exe in @(Get-Files $r.Path | Where-Object { $_.Extension -eq '.exe' })) {
             $name = "Claude guard: $($exe.FullName)"
             if (-not (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName $name -Group 'ClaudeGuard' -Direction Outbound -Program $exe.FullName -Action Block | Out-Null; $news += "Took $($exe.Name) of the desktop app off the internet." }
         }
     }
-    ConvertTo-Json @($report) -Depth 4 | Set-Content $state -Encoding UTF8
+    ConvertTo-Json @($report | Where-Object { $_.Read }) -Depth 4 | Set-Content $state -Encoding UTF8
 }
 if ($Auto) {
     Add-Content "$Data\log.txt" ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $(if ($news.Count) { $news -join ' | ' } else { 'nothing new' }))
@@ -142,6 +152,6 @@ if ($Auto) {
     exit
 }
 if (-not $report.Count) { 'No Claude app found on this PC.' }
-foreach ($r in $report) { '{0} {1}: {2}' -f $r.App, $r.Version, $(if ($r.Has.Count) { 'FOUND ' + ($r.Has -join ', ') } else { 'none of the known checks' }) }
+foreach ($r in $report) { '{0} {1}: {2}' -f $r.App, $r.Version, $(if ($r.Has.Count) { 'FOUND ' + ($r.Has -join ', ') } elseif (-not $r.Read) { 'COULD NOT BE CHECKED' } else { 'none of the known checks' }) }
 'Lead to a fingerprinting company: ' + (@($sites) -join ', ')
 'Blocked right now: ' + $(if (@(Get-Blocked).Count) { @(Get-Blocked) -join ', ' } else { 'nothing' })
