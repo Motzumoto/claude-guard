@@ -28,6 +28,8 @@ $marks = [ordered]@{
 }
 # These report to the address the app itself needs, so the only way to stop them is to take the app offline.
 $cutOff = @('Umber Finch', 'Glistening Summit')
+# Reading more than this could use up the time of the whole run. The real apps are well under 1 GB.
+$maxSize = 2GB
 $hostRx = [regex]'(?<![A-Za-z0-9.-])(?:[a-z0-9-]{1,40}\.){1,3}(?:anthropic\.com|claude\.ai|claude\.com)(?![A-Za-z0-9.-])'
 $urlRx = [regex]'https?://((?:[a-z0-9-]{1,40}\.){1,4}[a-z]{2,6})(?=[/"''`: ])'
 
@@ -47,22 +49,31 @@ function Read-App([string]$Path, $Has, $Names) {
 }
 
 # Links are left out: one planted in somebody's profile could point this run, which is SYSTEM, at another program.
-function Get-Files([string]$Path, [bool]$Top = $true) {
-    $i = Get-Item -LiteralPath $Path -Force
-    if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { if ($Top) { throw 'it is a link' }; return }
-    if (-not $i.PSIsContainer) { return $i }
-    foreach ($c in @(Get-ChildItem -LiteralPath $Path -Force)) { Get-Files $c.FullName $false }
+# shortcut: a link swapped in right after this look still gets through, and could cost one program its internet until
+# -Uninstall. Check the opened file's final path if that ever matters.
+function Assert-NoLink([string]$Path, [string]$Root) {
+    for ($p = $Path; $p.Length -gt $Root.Length; $p = Split-Path $p) {
+        if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$p is a link" }
+    }
+}
+# What can't be opened goes into $Missed, and the rest is still returned.
+function Get-Files([string]$Path, $Missed) {
+    try { $all = @(Get-Item -LiteralPath $Path -Force); if ($all[0].PSIsContainer) { $all = @(Get-ChildItem -LiteralPath $Path -Force) } } catch { $Missed.Add($_.Exception.Message); return }
+    foreach ($c in $all) {
+        if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        if ($c.PSIsContainer) { Get-Files $c.FullName $Missed } else { $c }
+    }
 }
 
 function Get-Apps {
-    if ($TestApp) { return [pscustomobject]@{ App = 'Claude desktop'; Version = 'test'; Path = $TestApp } }
+    if ($TestApp) { return [pscustomobject]@{ App = 'Claude desktop'; Version = 'test'; Path = $TestApp; Root = Split-Path $TestApp } }
     $who = @{}; if ($admin) { $who.AllUsers = $true }
-    foreach ($p in @(Get-AppxPackage -Name '*Claude*' @who -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = "$($p.Version)"; Path = $p.InstallLocation } }
+    foreach ($p in @(Get-AppxPackage -Name '*Claude*' @who -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = "$($p.Version)"; Path = $p.InstallLocation; Root = $p.InstallLocation } }
     # Every profile on the PC. Without admin rights only your own can be read.
     foreach ($u in @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-*' | ForEach-Object { $_.ProfileImagePath })) {
-        foreach ($d in @(Get-ChildItem "$u\AppData\Local\AnthropicClaude" -Directory -Filter 'app-*' -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = $d.Name.Substring(4); Path = $d.FullName } }
+        foreach ($d in @(Get-ChildItem "$u\AppData\Local\AnthropicClaude" -Directory -Filter 'app-*' -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = $d.Name.Substring(4); Path = $d.FullName; Root = $u } }
         $i = Get-Item "$u\.local\bin\claude.exe" -ErrorAction SilentlyContinue
-        if ($i) { [pscustomobject]@{ App = 'Claude Code'; Version = "$($i.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) ($($i.Length))"; Path = $i.FullName } }
+        if ($i) { [pscustomobject]@{ App = 'Claude Code'; Version = "$($i.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) ($($i.Length))"; Path = $i.FullName; Root = $u } }
     }
 }
 
@@ -90,6 +101,11 @@ function Show-Note([string]$Text) {
     $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))
 }
+
+function Send-Note([string]$Text) { if (-not $TestApp) { [IO.File]::WriteAllText("$Data\note.txt", $Text); Start-ScheduledTask -TaskName $noteTask } }
+function Write-Log([string]$Text) { Add-Content "$Data\log.txt" ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $Text) }
+# Whatever goes wrong in a daily run, it must not go wrong quietly.
+trap { if ($Auto) { Write-Log "FAILED: $_"; Send-Note "The daily check failed: $_" }; break }
 
 if ($Note) { Show-Note ([IO.File]::ReadAllText("$Data\note.txt")); exit }
 if (($Install -or $Uninstall) -and -not $admin) { 'This needs a PowerShell window that you opened with "Run as administrator". Nothing was changed.'; exit 1 }
@@ -119,18 +135,20 @@ $state = "$Data\last-look.json"; $before = @{}
 try { foreach ($r in (Get-Content $state -Raw | ConvertFrom-Json)) { $before["$($r.App)|$($r.Version)|$($r.Path)"] = $r } } catch { }
 $report = @(); $news = @(); $sites = [Collections.Generic.HashSet[string]]::new([string[]]$always)
 foreach ($app in @(Get-Apps)) {
-    $was = $before["$($app.App)|$($app.Version)|$($app.Path)"]; $read = $true
+    $was = $before["$($app.App)|$($app.Version)|$($app.Path)"]; $missed = [Collections.Generic.List[string]]::new()
     $has = [Collections.Generic.HashSet[string]]::new(); $names = [Collections.Generic.HashSet[string]]::new()
     if ($was) { foreach ($h in $was.Has) { [void]$has.Add($h) }; foreach ($h in $was.Names) { [void]$names.Add($h) } }   # same version: no need to read it again
     else {
-        # One app that can't be read must not stop the look at the others.
-        try { foreach ($f in @(Get-Files $app.Path | Where-Object { $_.Extension -in '.asar', '.js', '.node', '.bin', '.wasm', '.exe' })) { Read-App $f.FullName $has $names } }
-        catch { $read = $false; $news += "$($app.App) $($app.Version) could not be checked: $($_.Exception.Message)" }
+        try {
+            Assert-NoLink $app.Path $app.Root; $left = $maxSize
+            foreach ($f in @(Get-Files $app.Path $missed | Where-Object { $_.Extension -in '.asar', '.js', '.node', '.bin', '.wasm', '.exe' })) { if (($left -= $f.Length) -lt 0) { throw 'it is too big' }; try { Read-App $f.FullName $has $names } catch { $missed.Add($_.Exception.Message) } }
+        } catch { $missed.Add($_.Exception.Message) }
+        if ($missed.Count) { $news += "$($app.App) $($app.Version) could not be checked completely: $($missed[0])" }
         if ($has.Count) { $news += "$($app.App) contains: $(@($has) -join ', ')" }
     }
     # Looked up every time: an address can be pointed somewhere else without a new version.
     foreach ($n in $names) { if ($n -match $vendors -or @(Get-Behind $n | Where-Object { $_ -match $vendors }).Count) { [void]$sites.Add($n) } }
-    $report += [pscustomobject]@{ App = $app.App; Version = $app.Version; Path = $app.Path; Has = @($has); Names = @($names); Read = $read }
+    $report += [pscustomobject]@{ App = $app.App; Version = $app.Version; Path = $app.Path; Root = $app.Root; Has = @($has); Names = @($names); Read = -not $missed.Count }
 }
 
 if ($Install -or $Auto) {
@@ -138,20 +156,25 @@ if ($Install -or $Auto) {
     $add = @($want | Where-Object { $_ -notin $now })
     if ($add.Count) { Set-Blocked $want; $news += "Blocked: $($add -join ', ')" }
     foreach ($r in @($report | Where-Object { $_.App -eq 'Claude desktop' -and @($_.Has | Where-Object { $_ -in $cutOff }).Count })) {
-        foreach ($exe in @(Get-Files $r.Path | Where-Object { $_.Extension -eq '.exe' })) {
-            $name = "Claude guard: $($exe.FullName)"
-            if (-not (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName $name -Group 'ClaudeGuard' -Direction Outbound -Program $exe.FullName -Action Block | Out-Null; $news += "Took $($exe.Name) of the desktop app off the internet." }
-        }
+        $missed = [Collections.Generic.List[string]]::new()
+        try {
+            Assert-NoLink $r.Path $r.Root
+            foreach ($exe in @(Get-Files $r.Path $missed | Where-Object { $_.Extension -eq '.exe' })) {
+                $name = "Claude guard: $($exe.FullName)"
+                if (-not (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName $name -Group 'ClaudeGuard' -Direction Outbound -Program $exe.FullName -Action Block | Out-Null; $news += "Took $($exe.Name) of the desktop app off the internet." }
+            }
+        } catch { $missed.Add($_.Exception.Message) }
+        if ($missed.Count) { $r.Read = $false; $news += "$($r.App) $($r.Version) could not be taken offline completely: $($missed[0])" }
     }
     ConvertTo-Json @($report | Where-Object { $_.Read }) -Depth 4 | Set-Content $state -Encoding UTF8
 }
 if ($Auto) {
-    Add-Content "$Data\log.txt" ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $(if ($news.Count) { $news -join ' | ' } else { 'nothing new' }))
+    Write-Log $(if ($news.Count) { $news -join ' | ' } else { 'nothing new' })
     # shortcut: with nobody signed in the note is only in the log, add a check at sign-in if that ever matters.
-    if ($news.Count -and -not $TestApp) { [IO.File]::WriteAllText("$Data\note.txt", $news -join "`n"); Start-ScheduledTask -TaskName $noteTask }
+    if ($news.Count) { Send-Note ($news -join "`n") }
     exit
 }
 if (-not $report.Count) { 'No Claude app found on this PC.' }
-foreach ($r in $report) { '{0} {1}: {2}' -f $r.App, $r.Version, $(if ($r.Has.Count) { 'FOUND ' + ($r.Has -join ', ') } elseif (-not $r.Read) { 'COULD NOT BE CHECKED' } else { 'none of the known checks' }) }
+foreach ($r in $report) { '{0} {1}: {2}' -f $r.App, $r.Version, $(if ($r.Has.Count) { 'FOUND ' + ($r.Has -join ', ') } elseif (-not $r.Read) { 'COULD NOT BE CHECKED COMPLETELY' } else { 'none of the known checks' }) }
 'Lead to a fingerprinting company: ' + (@($sites) -join ', ')
 'Blocked right now: ' + $(if (@(Get-Blocked).Count) { @(Get-Blocked) -join ', ' } else { 'nothing' })

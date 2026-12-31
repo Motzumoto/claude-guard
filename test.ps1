@@ -33,12 +33,26 @@ try {
     Check 'a tampered result cannot add its own hosts lines' ([IO.File]::ReadAllText("$w\hosts", $latin1) -ceq $after)
 
     Check 'the result of one app is not used for another' ([bool]((Guard 'dirty' @() 'clean') -match 'FOUND Umber Finch'))
-    $lock = [IO.File]::Open("$w\dirty\a.js", 'Open', 'Read', 'None')
-    try { $out = Guard 'dirty' @('-Auto') 'locked' } finally { $lock.Dispose() }
-    Check 'a locked file is reported' ([bool]([IO.File]::ReadAllText("$w\data-locked\log.txt") -match 'could not be checked'))
-    Check 'and read again the next time' ([bool]((Guard 'dirty' @() 'locked') -match 'FOUND Umber Finch'))
+    function Log([string]$Data) { [IO.File]::ReadAllText("$w\data-$Data\log.txt") }
+    New-Item -ItemType Directory "$w\mixed" -Force | Out-Null; 'x' | Set-Content "$w\mixed\a.js"; 'umber-finch' | Set-Content "$w\mixed\b.js"
+    $lock = [IO.File]::Open("$w\mixed\a.js", 'Open', 'Read', 'None')
+    try { Guard 'mixed' @('-Auto') | Out-Null } finally { $lock.Dispose() }
+    Check 'a locked file is reported' ((Log 'mixed') -match 'could not be checked completely')
+    Check 'and the files next to it are still checked' ((Log 'mixed') -match 'contains: Umber Finch')
+    'cai_glistening_summit' | Set-Content "$w\mixed\a.js"
+    Check 'and it is read again the next time' ([bool]((Guard 'mixed' @()) -match 'Glistening Summit'))
+    Guard 'mixed' @('-Auto') | Out-Null
+    Remove-Item "$w\mixed" -Recurse -Force; New-Item -ItemType Junction "$w\mixed" -Target "$w\dirty" | Out-Null
+    Guard 'mixed' @('-Auto') | Out-Null; [IO.Directory]::Delete("$w\mixed")
+    Check 'an app that turned into a link is refused, not cut off' ((Log 'mixed') -match 'could not be taken offline completely: .* is a link')
+    $lock = [IO.File]::Open("$w\hosts", 'Open', 'Read', 'None')
+    try { Guard 'clean' @('-Auto') 'stuck' 2>$null | Out-Null } catch { } finally { $lock.Dispose() }
+    Check 'a run that fails says so in the log' ((Log 'stuck') -match 'FAILED: ')
     New-Item -ItemType Directory "$w\linked" -Force | Out-Null; New-Item -ItemType Junction "$w\linked\elsewhere" -Target "$w\dirty" | Out-Null
     Check 'does not follow a link out of the app' ([bool]((Guard 'linked' @()) -match 'none of the known checks'))
     [IO.Directory]::Delete("$w\linked\elsewhere")
+    New-Item -ItemType Directory "$w\huge" -Force | Out-Null; [IO.File]::WriteAllText("$w\huge\a.js", 'x'); fsutil sparse setflag "$w\huge\a.js" | Out-Null
+    $f = [IO.File]::OpenWrite("$w\huge\a.js"); $f.SetLength(3GB); $f.Dispose()
+    Check 'a gigantic file is reported and not read' ([bool]((Guard 'huge' @()) -match 'COULD NOT BE CHECKED'))
 } finally { Remove-Item $w -Recurse -Force -ErrorAction SilentlyContinue }
 if ($script:bad) { "$($script:bad) failed"; exit 1 } else { 'all good' }
