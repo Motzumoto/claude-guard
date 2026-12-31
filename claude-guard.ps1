@@ -135,7 +135,7 @@ $state = "$Data\last-look.json"; $before = @{}
 # A saved result that can't be read only means that everything is looked at again.
 try { foreach ($r in (Get-Content $state -Raw | ConvertFrom-Json)) { $before["$($r.App)|$($r.Version)|$($r.Path)"] = $r } } catch { }
 $report = @(); $news = @(); $sites = [Collections.Generic.HashSet[string]]::new([string[]]$always)
-$left = $maxSize   # for all apps together. What doesn't fit is reported and gets its turn in the next run.
+$left = $maxSize   # for all apps together. What doesn't fit is reported and tried again in the next run.
 foreach ($app in @(Get-Apps)) {
     $was = $before["$($app.App)|$($app.Version)|$($app.Path)"]; $missed = [Collections.Generic.List[string]]::new()
     $has = [Collections.Generic.HashSet[string]]::new(); $names = [Collections.Generic.HashSet[string]]::new()
@@ -143,7 +143,7 @@ foreach ($app in @(Get-Apps)) {
     else {
         try {
             Assert-NoLink $app.Path $app.Root
-            foreach ($f in @(Get-Files $app.Path $missed | Where-Object { $_.Extension -in '.asar', '.js', '.node', '.bin', '.wasm', '.exe' })) { if (($left -= $f.Length) -lt 0) { throw 'too much to read in one run' }; try { Read-App $f.FullName $has $names } catch { $missed.Add($_.Exception.Message) } }
+            foreach ($f in @(Get-Files $app.Path $missed | Where-Object { $_.Extension -in '.asar', '.js', '.node', '.bin', '.wasm', '.exe' })) { if ($f.Length -gt $left) { $missed.Add("$($f.Name) is too much to read in one run"); continue }; $left -= $f.Length; try { Read-App $f.FullName $has $names } catch { $missed.Add($_.Exception.Message) } }
         } catch { $missed.Add($_.Exception.Message) }
         if ($missed.Count) { $news += "$($app.App) $($app.Version) could not be checked completely: $($missed[0])" }
         if ($has.Count) { $news += "$($app.App) contains: $(@($has) -join ', ')" }

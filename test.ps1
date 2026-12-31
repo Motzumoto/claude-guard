@@ -54,5 +54,7 @@ try {
     New-Item -ItemType Directory "$w\huge" -Force | Out-Null; [IO.File]::WriteAllText("$w\huge\a.js", 'x'); fsutil sparse setflag "$w\huge\a.js" | Out-Null
     $f = [IO.File]::OpenWrite("$w\huge\a.js"); $f.SetLength(3GB); $f.Dispose()
     Check 'a gigantic file is reported and not read' ([bool]((Guard 'huge' @()) -match 'COULD NOT BE CHECKED'))
+    'umber-finch' | Set-Content "$w\huge\b.js"
+    Check 'and does not hide what is next to it' ([bool]((Guard 'huge' @()) -match 'FOUND Umber Finch'))
 } finally { Remove-Item $w -Recurse -Force -ErrorAction SilentlyContinue }
 if ($script:bad) { "$($script:bad) failed"; exit 1 } else { 'all good' }
