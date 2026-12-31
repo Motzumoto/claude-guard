@@ -68,7 +68,8 @@ function Get-Files([string]$Path, $Missed) {
 function Get-Apps {
     if ($TestApp) { return [pscustomobject]@{ App = 'Claude desktop'; Version = 'test'; Path = $TestApp; Root = Split-Path $TestApp } }
     $who = @{}; if ($admin) { $who.AllUsers = $true }
-    foreach ($p in @(Get-AppxPackage -Name '*Claude*' @who -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = "$($p.Version)"; Path = $p.InstallLocation; Root = $p.InstallLocation } }
+    # A package in developer mode can lie in a folder that anybody can change. The others are in a protected one.
+    foreach ($p in @(Get-AppxPackage -Name '*Claude*' @who -ErrorAction SilentlyContinue | Where-Object { -not $_.IsDevelopmentMode })) { [pscustomobject]@{ App = 'Claude desktop'; Version = "$($p.Version)"; Path = $p.InstallLocation; Root = $p.InstallLocation } }
     # Every profile on the PC. Without admin rights only your own can be read.
     foreach ($u in @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-*' | ForEach-Object { $_.ProfileImagePath })) {
         foreach ($d in @(Get-ChildItem "$u\AppData\Local\AnthropicClaude" -Directory -Filter 'app-*' -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = $d.Name.Substring(4); Path = $d.FullName; Root = $u } }
@@ -134,14 +135,15 @@ $state = "$Data\last-look.json"; $before = @{}
 # A saved result that can't be read only means that everything is looked at again.
 try { foreach ($r in (Get-Content $state -Raw | ConvertFrom-Json)) { $before["$($r.App)|$($r.Version)|$($r.Path)"] = $r } } catch { }
 $report = @(); $news = @(); $sites = [Collections.Generic.HashSet[string]]::new([string[]]$always)
+$left = $maxSize   # for all apps together. What doesn't fit is reported and gets its turn in the next run.
 foreach ($app in @(Get-Apps)) {
     $was = $before["$($app.App)|$($app.Version)|$($app.Path)"]; $missed = [Collections.Generic.List[string]]::new()
     $has = [Collections.Generic.HashSet[string]]::new(); $names = [Collections.Generic.HashSet[string]]::new()
     if ($was) { foreach ($h in $was.Has) { [void]$has.Add($h) }; foreach ($h in $was.Names) { [void]$names.Add($h) } }   # same version: no need to read it again
     else {
         try {
-            Assert-NoLink $app.Path $app.Root; $left = $maxSize
-            foreach ($f in @(Get-Files $app.Path $missed | Where-Object { $_.Extension -in '.asar', '.js', '.node', '.bin', '.wasm', '.exe' })) { if (($left -= $f.Length) -lt 0) { throw 'it is too big' }; try { Read-App $f.FullName $has $names } catch { $missed.Add($_.Exception.Message) } }
+            Assert-NoLink $app.Path $app.Root
+            foreach ($f in @(Get-Files $app.Path $missed | Where-Object { $_.Extension -in '.asar', '.js', '.node', '.bin', '.wasm', '.exe' })) { if (($left -= $f.Length) -lt 0) { throw 'too much to read in one run' }; try { Read-App $f.FullName $has $names } catch { $missed.Add($_.Exception.Message) } }
         } catch { $missed.Add($_.Exception.Message) }
         if ($missed.Count) { $news += "$($app.App) $($app.Version) could not be checked completely: $($missed[0])" }
         if ($has.Count) { $news += "$($app.App) contains: $(@($has) -join ', ')" }
