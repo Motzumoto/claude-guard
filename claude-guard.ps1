@@ -3,16 +3,22 @@
 #   ... -Install     (admin) copy to Program Files, block Sift, run by itself at sign-in and once a day
 #   ... -Uninstall   (admin) take all of that out again
 #   ... -Auto        what the daily run does: look, block, and show a note only when something is new
-param([switch]$Install, [switch]$Uninstall, [switch]$Auto,
+#   ... -Note        show the last note (the daily run starts this one for the person who is signed in)
+#
+# The daily run is SYSTEM and not an admin run of yours: a program without admin rights can change your environment
+# variables and your PowerShell modules, and an admin run of yours would load them. For the same reason everything
+# it reads back or writes is in Program Files.
+param([switch]$Install, [switch]$Uninstall, [switch]$Auto, [switch]$Note,
       # Only test.ps1 uses these three.
-      [string]$HostsFile = "$env:SystemRoot\System32\drivers\etc\hosts", [string]$Data = "$env:ProgramData\ClaudeGuard", [string]$TestApp)
+      [string]$HostsFile = "$([Environment]::SystemDirectory)\drivers\etc\hosts", [string]$Data = "$([Environment]::GetFolderPath('ProgramFiles'))\ClaudeGuard", [string]$TestApp)
 $ErrorActionPreference = 'Stop'
-$tag = '# claude-guard'; $task = 'Claude guard'; $target = "$env:ProgramFiles\ClaudeGuard"
+$tag = '# claude-guard'; $task = 'Claude guard'; $noteTask = 'Claude guard note'
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $latin1 = [Text.Encoding]::GetEncoding(28591)   # keeps every byte of a file as it is
 # Anthropic's own name for a Sift server (a CNAME to hexagon-cdn.com).
 $always = @('s-cdn.anthropic.com')
 # Companies that recognise devices. Captcha and bot-wall companies are left out: blocking those locks you out.
-$vendors = '(^|\.)(sift\.com|siftscience\.com|hexagon-cdn\.com|castle\.io|fpjs\.io|fpjs\.sh|fpcdn\.io|threatmetrix\.com|online-metrix\.net|iovation\.com|iesnare\.com|seondf\.com|seon\.io|deviceinfresolver\.com|incognia\.com|forter\.com|riskified\.com|signifyd\.com)$'
+$vendors = '(^|\.)(sift\.com|siftscience\.com|hexagon-cdn\.com|castle\.io|fpjs\.io|fpjs\.sh|fpcdn\.io|threatmetrix\.com|online-metrix\.net|iovation\.com|iesnare\.com|seondf\.com|seon\.io|deviceinfresolver\.com|incognia\.com|forter\.com|riskified\.com|signifyd\.com)\z'
 # Text that only turns up in a file when the check is in there.
 $marks = [ordered]@{
     'Umber Finch'       = @('umber-finch', 'umberFinch')
@@ -42,10 +48,14 @@ function Read-App([string]$Path, $Has, $Names) {
 
 function Get-Apps {
     if ($TestApp) { return [pscustomobject]@{ App = 'Claude desktop'; Version = 'test'; Path = $TestApp } }
-    foreach ($p in @(Get-AppxPackage -Name '*Claude*' -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = "$($p.Version)"; Path = $p.InstallLocation } }
-    foreach ($d in @(Get-ChildItem "$env:LOCALAPPDATA\AnthropicClaude" -Directory -Filter 'app-*' -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = $d.Name.Substring(4); Path = $d.FullName } }
-    $code = "$env:USERPROFILE\.local\bin\claude.exe"
-    if (Test-Path $code) { $i = Get-Item $code; [pscustomobject]@{ App = 'Claude Code'; Version = "$($i.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) ($($i.Length))"; Path = $code } }
+    $who = @{}; if ($admin) { $who.AllUsers = $true }
+    foreach ($p in @(Get-AppxPackage -Name '*Claude*' @who -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = "$($p.Version)"; Path = $p.InstallLocation } }
+    # Every profile on the PC. Without admin rights only your own can be read.
+    foreach ($u in @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-*' | ForEach-Object { $_.ProfileImagePath })) {
+        foreach ($d in @(Get-ChildItem "$u\AppData\Local\AnthropicClaude" -Directory -Filter 'app-*' -ErrorAction SilentlyContinue)) { [pscustomobject]@{ App = 'Claude desktop'; Version = $d.Name.Substring(4); Path = $d.FullName } }
+        $i = Get-Item "$u\.local\bin\claude.exe" -ErrorAction SilentlyContinue
+        if ($i) { [pscustomobject]@{ App = 'Claude Code'; Version = "$($i.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) ($($i.Length))"; Path = $i.FullName } }
+    }
 }
 
 # Where a name really leads, asked from the DNS server and not from the hosts file.
@@ -59,10 +69,10 @@ function Set-Blocked([string[]]$Sites) {
     $old = [IO.File]::ReadAllText($HostsFile, $latin1)
     $lines = @($old -split "`r?`n" | Where-Object { $_ -notlike "*$tag" })
     while ($lines.Count -and -not $lines[-1].Trim()) { $lines = @($lines | Select-Object -SkipLast 1) }
-    foreach ($s in $Sites) { $lines += "0.0.0.0 $s $tag"; $lines += "::1 $s $tag" }
+    foreach ($s in @($Sites | Where-Object { $_ -match '\A(?:[a-z0-9-]{1,63}\.)+[a-z]{2,63}\z' })) { $lines += "0.0.0.0 $s $tag"; $lines += "::1 $s $tag" }
     if (-not (Test-Path "$Data\hosts-original.txt")) { [IO.File]::WriteAllText("$Data\hosts-original.txt", $old, $latin1) }
     [IO.File]::WriteAllText($HostsFile, ($lines -join "`r`n") + "`r`n", $latin1)
-    ipconfig /flushdns | Out-Null
+    & "$([Environment]::SystemDirectory)\ipconfig.exe" /flushdns | Out-Null
 }
 
 function Show-Note([string]$Text) {
@@ -73,26 +83,27 @@ function Show-Note([string]$Text) {
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))
 }
 
-if ($Install -or $Uninstall) {
-    $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 'This needs a PowerShell window that you opened with "Run as administrator". Nothing was changed.'; exit 1 }
-}
-New-Item -ItemType Directory $Data -Force | Out-Null
+if ($Note) { Show-Note ([IO.File]::ReadAllText("$Data\note.txt")); exit }
+if (($Install -or $Uninstall) -and -not $admin) { 'This needs a PowerShell window that you opened with "Run as administrator". Nothing was changed.'; exit 1 }
 
 if ($Uninstall) {
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    $task, $noteTask | ForEach-Object { Unregister-ScheduledTask -TaskName $_ -Confirm:$false -ErrorAction SilentlyContinue }
     Get-NetFirewallRule -Group 'ClaudeGuard' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    Set-Blocked @(); Remove-Item $target, $Data -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path $Data) { Set-Blocked @(); Remove-Item $Data -Recurse -Force }
     'Claude guard is gone, nothing is blocked any more.'; exit
 }
+if ($Install -or $Auto) { New-Item -ItemType Directory $Data -Force | Out-Null }
 if ($Install) {
-    # The daily run has admin rights, so its script lives where only an admin can change it.
-    New-Item -ItemType Directory $target -Force | Out-Null; Copy-Item $MyInvocation.MyCommand.Path "$target\claude-guard.ps1" -Force
-    $do = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$target\claude-guard.ps1`" -Auto"
-    $user = "$env:USERDOMAIN\$env:USERNAME"
-    $when = @((New-ScheduledTaskTrigger -AtLogOn -User $user), (New-ScheduledTaskTrigger -Daily -At '12:00'))
+    Copy-Item $MyInvocation.MyCommand.Path "$Data\claude-guard.ps1" -Force
+    $sys = [Environment]::SystemDirectory; $run = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Data\claude-guard.ps1`""
+    $signIn = New-ScheduledTaskTrigger -AtLogOn; $signIn.Delay = 'PT1M'   # by then the desktop can show a note
     $how = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -Priority 8
-    Register-ScheduledTask -TaskName $task -Action $do -Trigger $when -Settings $how -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest) -Description 'Looks for hidden device checks in Claude apps and blocks them' -Force | Out-Null
+    Register-ScheduledTask -TaskName $task -Description 'Looks for hidden device checks in Claude apps and blocks them' -Force -Settings $how `
+        -Trigger $signIn, (New-ScheduledTaskTrigger -Daily -At '12:00') -Principal (New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount) `
+        -Action (New-ScheduledTaskAction -Execute "$sys\WindowsPowerShell\v1.0\powershell.exe" -Argument "$run -Auto") | Out-Null
+    # SYSTEM can't show a note, so this one runs without admin rights for whoever is signed in.
+    Register-ScheduledTask -TaskName $noteTask -Description 'Shows what Claude guard found' -Force -Settings $how -Principal (New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545') `
+        -Action (New-ScheduledTaskAction -Execute "$sys\conhost.exe" -Argument "--headless $sys\WindowsPowerShell\v1.0\powershell.exe $run -Note") | Out-Null
 }
 
 $state = "$Data\last-look.json"; $before = @{}
@@ -126,7 +137,9 @@ if ($Install -or $Auto) {
 }
 if ($Auto) {
     Add-Content "$Data\log.txt" ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $(if ($news.Count) { $news -join ' | ' } else { 'nothing new' }))
-    if ($news.Count -and -not $TestApp) { Show-Note ($news -join "`n") }; exit
+    # shortcut: with nobody signed in the note is only in the log, add a check at sign-in if that ever matters.
+    if ($news.Count -and -not $TestApp) { [IO.File]::WriteAllText("$Data\note.txt", $news -join "`n"); Start-ScheduledTask -TaskName $noteTask }
+    exit
 }
 if (-not $report.Count) { 'No Claude app found on this PC.' }
 foreach ($r in $report) { '{0} {1}: {2}' -f $r.App, $r.Version, $(if ($r.Has.Count) { 'FOUND ' + ($r.Has -join ', ') } else { 'none of the known checks' }) }

@@ -25,5 +25,11 @@ try {
     Check 'keeps the lines that were there, byte for byte' ($after.StartsWith($start, [StringComparison]::Ordinal))
     Guard 'dirty' @('-Auto') | Out-Null
     Check 'a second run adds nothing' ([IO.File]::ReadAllText("$w\hosts", $latin1) -ceq $after)
+
+    # Whatever a saved result says, only plain host names may reach the hosts file.
+    New-Item -ItemType Directory "$w\data-clean" -Force | Out-Null
+    ConvertTo-Json @([pscustomobject]@{ App = 'Claude desktop'; Version = 'test'; Path = ''; Has = @(); Names = @("x`n6.6.6.6 bank.example y.sift.com", "6.6.6.6 bank.example z.sift.com", "ok.sift.com`n") }) -Depth 4 | Set-Content "$w\data-clean\last-look.json" -Encoding UTF8
+    Guard 'clean' @('-Auto') | Out-Null
+    Check 'a tampered result cannot add its own hosts lines' ([IO.File]::ReadAllText("$w\hosts", $latin1) -ceq $after)
 } finally { Remove-Item $w -Recurse -Force -ErrorAction SilentlyContinue }
 if ($script:bad) { "$($script:bad) failed"; exit 1 } else { 'all good' }
