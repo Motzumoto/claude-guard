@@ -1,0 +1,29 @@
+# Runs the guard on a made-up app and a made-up hosts file. Needs no admin rights and changes nothing on the PC.
+#   powershell -ExecutionPolicy Bypass -File test.ps1
+$ErrorActionPreference = 'Stop'
+$w = Join-Path $env:TEMP "claude-guard-test-$PID"; $guard = Join-Path $PSScriptRoot 'claude-guard.ps1'; $script:bad = 0
+$latin1 = [Text.Encoding]::GetEncoding(28591)
+function Check([string]$What, [bool]$Ok) { if ($Ok) { "ok    $What" } else { "FAIL  $What"; $script:bad++ } }
+function Guard([string]$App, [string[]]$More) { powershell -NoProfile -ExecutionPolicy Bypass -File $guard -HostsFile "$w\hosts" -Data "$w\data-$App" -TestApp "$w\$App" @More }
+New-Item -ItemType Directory "$w\dirty", "$w\clean" -Force | Out-Null
+try {
+    # The mark sits across the edge of the 16 MB blocks the guard reads.
+    [IO.File]::WriteAllText("$w\dirty\a.js", ('a' * (16MB - 6)) + 'umber-finch "https://cdn.sift.com/s.js" "https://docs.anthropic.com/en"')
+    [IO.File]::WriteAllText("$w\clean\a.js", 'a small finch, sifting through https://example.com/ and notsift.com')
+    $start = "127.0.0.1 localhost`r`n10.0.0.5 nas # caf$([char]0xE9)`r`n"
+    [IO.File]::WriteAllText("$w\hosts", $start, $latin1)
+
+    $out = Guard 'dirty' @()
+    Check 'finds a mark across a block edge' ([bool]($out -match 'FOUND Umber Finch'))
+    Check 'a look changes nothing' ([IO.File]::ReadAllText("$w\hosts", $latin1) -ceq $start)
+    Check 'a clean app is reported clean' ([bool]((Guard 'clean' @()) -match 'none of the known checks'))
+
+    Guard 'dirty' @('-Auto') | Out-Null
+    $after = [IO.File]::ReadAllText("$w\hosts", $latin1)
+    Check 'blocks Sift under both names' ($after.Contains('0.0.0.0 cdn.sift.com ') -and $after.Contains('0.0.0.0 s-cdn.anthropic.com '))
+    Check 'leaves ordinary Anthropic addresses alone' (-not $after.Contains('docs.anthropic.com'))
+    Check 'keeps the lines that were there, byte for byte' ($after.StartsWith($start, [StringComparison]::Ordinal))
+    Guard 'dirty' @('-Auto') | Out-Null
+    Check 'a second run adds nothing' ([IO.File]::ReadAllText("$w\hosts", $latin1) -ceq $after)
+} finally { Remove-Item $w -Recurse -Force -ErrorAction SilentlyContinue }
+if ($script:bad) { "$($script:bad) failed"; exit 1 } else { 'all good' }
